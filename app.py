@@ -1,8 +1,10 @@
 import streamlit as st
 import pandas as pd
-import numpy as np
-import re
+import requests
 import os
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+from wordcloud import WordCloud
 
 # Language Engines
 import jieba
@@ -10,127 +12,92 @@ from pythainlp import word_tokenize as thai_tokenize
 import arabic_reshaper
 from bidi.algorithm import get_display
 
-# Visualization
-import matplotlib.pyplot as plt
-from wordcloud import WordCloud
-from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+# --- FONT MAPPER (Google Noto Fonts from GitHub) ---
+FONT_URLS = {
+    "Chinese": "https://github.com/googlefonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
+    "Thai": "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansThai/NotoSansThai-Regular.ttf",
+    "Arabic": "https://github.com/googlefonts/noto-fonts/raw/main/hinted/ttf/NotoSansArabic/NotoSansArabic-Regular.ttf"
+}
 
-# --- Page Config ---
-st.set_page_config(page_title="Eastern Verbatim Lab", layout="wide", page_icon="🏮")
+@st.cache_data(show_spinner="Downloading Language Font...")
+def download_font(lang):
+    url = FONT_URLS.get(lang)
+    font_filename = f"noto_{lang.lower()}.ttf"
+    
+    if not os.path.exists(font_filename):
+        response = requests.get(url)
+        with open(font_filename, "wb") as f:
+            f.write(response.content)
+    
+    # Register with Matplotlib
+    fe = fm.FontEntry(fname=font_filename, name=f'Noto{lang}')
+    fm.fontManager.ttflist.insert(0, fe)
+    plt.rcParams['font.family'] = fe.name
+    return font_filename
 
-# --- Font Handling (The "Tofu" Fix) ---
-st.sidebar.header("🔡 Font Configuration")
-st.sidebar.info("To avoid square boxes, upload a .ttf font file (e.g., NotoSans, Arial Unicode).")
-uploaded_font = st.sidebar.file_uploader("Upload Unicode Font (.ttf)", type=["ttf"])
-
-# If no font uploaded, try to find a system default (risky for ZH/TH/AR)
-FONT_PATH = None
-if uploaded_font:
-    with open("temp_font.ttf", "wb") as f:
-        f.write(uploaded_font.getbuffer())
-    FONT_PATH = "temp_font.ttf"
-
-# --- NLP Logic ---
+# --- NLP ENGINE ---
 def process_text(text, lang, stops):
     if not text or pd.isna(text): return ""
     text = str(text).strip()
     
     if lang == "Chinese":
-        tokens = list(jieba.cut(text))
-        tokens = [t.strip() for t in tokens if t.strip() not in stops and len(t.strip()) > 1]
-        return " ".join(tokens)
+        tokens = jieba.lcut(text)
+        return " ".join([t for t in tokens if t not in stops and len(t) > 1])
     
     elif lang == "Thai":
         tokens = thai_tokenize(text, engine="newmm")
-        tokens = [t.strip() for t in tokens if t.strip() not in stops and len(t.strip()) > 1]
-        return " ".join(tokens)
+        return " ".join([t for t in tokens if t not in stops and len(t) > 1])
     
     elif lang == "Arabic":
-        # Arabic must be reshaped and handled with BiDi for WordCloud
+        import re
         words = re.findall(r'[\u0600-\u06FF]+', text)
-        cleaned = [w for w in words if w not in stops and len(w) > 0]
-        # We reshape here so the WordCloud sees the joined letters correctly
-        reshaped = [get_display(arabic_reshaper.reshape(w)) for w in cleaned]
-        return " ".join(reshaped)
+        # Fix Arabic for WordCloud (Reshape + Bidi)
+        reshaped = [arabic_reshaper.reshape(w) for w in words if w not in stops]
+        return " ".join([get_display(w) for w in reshaped])
     
     return text
 
-# --- Sidebar UI ---
+# --- UI SETUP ---
+st.title("🧪 Auto-Font Eastern Lab")
+
 with st.sidebar:
-    st.header("⚙️ Data Settings")
-    uploaded_file = st.file_uploader("Upload Verbatim Excel", type=["xlsx"])
-    lang_choice = st.selectbox("Select Language", ["Chinese", "Thai", "Arabic"])
+    st.header("⚙️ Configuration")
+    lang_choice = st.selectbox("Dataset Language", ["Chinese", "Thai", "Arabic"])
+    uploaded_file = st.file_uploader("Upload Excel", type=["xlsx"])
     
     st.divider()
     user_stops = st.text_area("Exclusions (comma separated)", "")
     stop_list = [s.strip() for s in user_stops.split(",") if s.strip()]
 
-# --- Main App Logic ---
 if uploaded_file:
-    df_raw = pd.read_excel(uploaded_file)
-    cols = df_raw.columns.tolist()
+    # 1. Automatically download and register the right font
+    current_font_path = download_font(lang_choice)
     
-    v_col = st.sidebar.selectbox("Verbatim Column", cols)
-    p_col = st.sidebar.selectbox("Product ID Column", cols)
+    df_raw = pd.read_excel(uploaded_file)
+    v_col = st.selectbox("Verbatim Column", df_raw.columns)
+    p_col = st.selectbox("Product ID Column", df_raw.columns)
 
-    if st.sidebar.button("🚀 Run Analysis"):
+    if st.button("🚀 Analyze with Auto-Font"):
         df_proc = df_raw.copy()
         df_proc['cleaned'] = df_proc[v_col].apply(lambda x: process_text(x, lang_choice, stop_list))
-        df_proc = df_proc[df_proc['cleaned'] != ""]
-        st.session_state['processed_df'] = df_proc
-
-if 'processed_df' in st.session_state:
-    df = st.session_state['processed_df']
-    p_list = sorted(df[p_col].unique().astype(str))
-    
-    tab1, tab2 = st.tabs(["📊 Word Cloud", "⚔️ Comparison"])
-
-    with tab1:
-        target_p = st.selectbox("Select Fragrance", p_list)
-        p_data = df[df[p_col].astype(str) == target_p]['cleaned']
         
-        if not p_data.empty:
-            full_text = " ".join(p_data)
-            
-            if not FONT_PATH:
-                st.warning("⚠️ No font uploaded. You will likely see square boxes in the cloud.")
-
-            try:
-                wc = WordCloud(
-                    font_path=FONT_PATH,
-                    background_color="white",
-                    width=1000,
-                    height=600,
-                    collocations=False
-                ).generate(full_text)
-                
-                fig, ax = plt.subplots(figsize=(10, 6))
-                ax.imshow(wc, interpolation='bilinear')
-                ax.axis("off")
-                st.pyplot(fig)
-            except Exception as e:
-                st.error(f"Error generating cloud: {e}")
-            
-            # Show Frequencies
-            st.subheader("Top Descriptors")
-            words = full_text.split()
-            freq = pd.Series(words).value_counts().reset_index()
-            freq.columns = ['Descriptor', 'Count']
-            st.dataframe(freq.head(10), use_container_width=True)
-            
-    with tab2:
-        st.subheader("Olfactive Comparison")
-        c1, c2 = st.columns(2)
-        p_a = c1.selectbox("Product A", p_list, index=0)
-        p_b = c2.selectbox("Product B", p_list, index=min(1, len(p_list)-1))
+        # Visualize
+        target_p = df_proc[p_col].iloc[0] # Just taking the first for example
+        full_text = " ".join(df_proc['cleaned'].astype(str))
         
-        text_a = " ".join(df[df[p_col].astype(str) == p_a]['cleaned'])
-        text_b = " ".join(df[df[p_col].astype(str) == p_b]['cleaned'])
-        
-        if text_a and text_b:
-            vec = TfidfVectorizer()
-            matrix = vec.fit_transform([text_a, text_b])
-            sim = cosine_similarity(matrix)[0][1]
-            st.metric("Olfactive Profile Similarity", f"{round(sim*100, 1)}%")
-            st.progress(sim)
+        if full_text.strip():
+            wc = WordCloud(
+                font_path=current_font_path,
+                background_color="white",
+                width=1000, height=600,
+                collocations=False
+            ).generate(full_text)
+            
+            fig, ax = plt.subplots(figsize=(10, 6))
+            ax.imshow(wc, interpolation='bilinear')
+            ax.axis("off")
+            st.pyplot(fig)
+            
+            st.success(f"Successfully rendered {lang_choice} using Noto Sans.")
+        else:
+            st.error("Text cleaning returned empty results.")
