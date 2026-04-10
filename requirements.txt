@@ -9,4 +9,4 @@ wordcloud
 matplotlib
 scikit-learn
 numpy
-pillow
+requests
