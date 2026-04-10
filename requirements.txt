@@ -1,0 +1,12 @@
+streamlit
+pandas
+openpyxl
+jieba
+pythainlp
+arabic-reshaper
+python-bidi
+wordcloud
+matplotlib
+scikit-learn
+numpy
+pillow
